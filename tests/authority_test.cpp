@@ -97,6 +97,7 @@ DF_TEST(authority_duplicate_rejected) {
   std::uint64_t committed1 = p.committed_digest();
   std::uint64_t before = p.fab->stale_rejections();
   df_test::DriveResult dr2 = p.drive();
+  CHECK(dr2.committed == 0);
   CHECK(p.fab->stale_rejections() == before + 1);
   CHECK(p.fab->sequence_generated(SequenceId::from(10)) == 1);
   CHECK(p.committed_digest() == committed1);  // committed state unchanged
@@ -107,6 +108,7 @@ DF_TEST(authority_stale_epoch_rejected) {
   (void)p.fab->roll_epoch();
   std::uint64_t before = p.fab->stale_rejections();
   df_test::DriveResult dr = p.drive();
+  CHECK(dr.committed == 0);
   CHECK(p.fab->stale_rejections() == before + 1);
   CHECK(p.fab->sequence_generated(SequenceId::from(10)) == 0);
   // Committed executor state was initialized (S0) but not advanced, and a fresh
@@ -123,6 +125,7 @@ DF_TEST(authority_stale_worker_boot_rejected) {
   (void)p.fab->register_worker(w);
   std::uint64_t before = p.fab->stale_rejections();
   df_test::DriveResult dr = p.drive();
+  CHECK(dr.committed == 0);
   CHECK(p.fab->stale_rejections() == before + 1);
   CHECK(p.fab->sequence_generated(SequenceId::from(10)) == 0);
   CHECK(p.committed_digest() != 0);
@@ -135,6 +138,7 @@ DF_TEST(authority_stale_attempt_rejected) {
   CHECK(rr.retried);
   std::uint64_t before = p.fab->stale_rejections();
   df_test::DriveResult dr = p.drive();
+  CHECK(dr.committed == 0);
   CHECK(p.fab->stale_rejections() == before + 1);
   CHECK(p.fab->sequence_generated(SequenceId::from(10)) == 0);
   CHECK(p.committed_digest() != 0);
@@ -172,6 +176,7 @@ DF_TEST(authority_after_cancel_rejected) {
   (void)p.fab->cancel(SequenceId::from(10));
   std::uint64_t before = p.fab->stale_rejections();
   df_test::DriveResult dr = p.drive();
+  CHECK(dr.committed == 0);
   CHECK(p.fab->stale_rejections() == before + 1);
   CHECK(p.fab->sequence_generated(SequenceId::from(10)) == 0);
   CHECK(p.committed_digest() != 0);
@@ -184,6 +189,7 @@ DF_TEST(authority_reject_leaves_digest_for_retry) {
   Primed p; p.setup(WorkerBootId::from(17));
   (void)p.fab->roll_epoch();
   df_test::DriveResult dr = p.drive();
+  CHECK(dr.committed == 0);
   std::uint64_t s0 = p.committed_digest();
   CHECK(s0 != 0);
   std::uint64_t before = p.fab->stale_rejections();

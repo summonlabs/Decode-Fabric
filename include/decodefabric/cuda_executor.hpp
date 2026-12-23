@@ -1,7 +1,9 @@
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "decodefabric/executor.hpp"
 
@@ -36,6 +38,9 @@ class CudaDecodeExecutor final : public DecodeExecutor {
   Result<void> abort(const AbortPrepared& abort) override;
 
   static constexpr std::uint64_t kStateSize = 8;
+  // States and receipts beyond this many are forgotten, oldest first, and the
+  // device memory is freed. A state that is needed again is rebuilt.
+  static constexpr std::size_t kRetained = 65536;
 
   // Helpers for tests/benchmarks.
   static std::vector<float> initial_state(StateId id, std::uint64_t seed);
@@ -76,19 +81,24 @@ class CudaDecodeExecutor final : public DecodeExecutor {
     std::uint64_t tentative_checksum = 0;
     std::uint64_t prepared_pre_digest = 0;
     std::uint64_t prepared_post_digest = 0;
+    DispatchId committed_dispatch;    // dispatch of the last committed step
+    std::uint64_t last_used = 0;
   };
 
   Result<PreparedMember> prepare_member(const DecodeMemberSpec& m,
                                           const DecodeExecutionRequest& req,
                                           Nanoseconds* active_ns);
-  Result<void> ensure_initialized(DevState& st, const DecodeMemberSpec& m);
+  Result<void> ensure_initialized(DevState& st, const DecodeMemberSpec& m, DispatchId dispatch);
+  void forget_old();
   static void clear_tentative(DevState& st);
 
   mutable std::mutex mu_;
   std::map<StateId, DevState> states_;
   std::unordered_map<GrantId, MemberReceipt> receipts_by_grant_;
   std::unordered_map<ProposalId, bool> consumed_proposals_;
+  std::deque<std::pair<GrantId, ProposalId>> consumed_order_;
   std::uint64_t next_proposal_ = 0;
+  std::uint64_t uses_ = 0;
   DeviceId device_id_;
   ExecutorId id_;
   DeviceDescriptor device_;

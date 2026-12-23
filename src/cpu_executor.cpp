@@ -96,11 +96,27 @@ std::uint32_t CpuDecodeExecutor::step_token(const std::vector<double>& s) {
   return best;
 }
 
-Result<void> CpuDecodeExecutor::ensure_initialized(SeqState& st, const DecodeMemberSpec& m) {
-  // Deterministic S0 from (state.id, attempt); the seed never depends on the
-  // generated-token count so that a fresh worker reproduces the same S0.
-  if (st.state.empty()) {
-    st.state = initial_state(m.state.id, m.attempt.value());
+void CpuDecodeExecutor::forget_old() {
+  if (states_.size() > kRetained) {
+    const std::uint64_t keep_from = uses_ - kRetained / 2;
+    std::erase_if(states_, [&](const auto& kv) { return !kv.second.has_tentative && kv.second.last_used < keep_from; });
+  }
+  while (consumed_order_.size() > kRetained) {
+    receipts_by_grant_.erase(consumed_order_.front().first);
+    consumed_proposals_.erase(consumed_order_.front().second);
+    consumed_order_.pop_front();
+  }
+}
+
+Result<void> CpuDecodeExecutor::ensure_initialized(SeqState& st, const DecodeMemberSpec& m, DispatchId dispatch) {
+  // Deterministic S0 from (state.id, first attempt); the seed never depends on
+  // the generated-token count so that a fresh worker reproduces the same S0.
+  // A state ahead of a newer dispatch holds a step whose receipt was refused
+  // (a retry, a lost connection, an earlier snapshot): it is built again.
+  if (st.state.empty() ||
+      (st.tokens > m.generated_tokens && dispatch.value() > st.committed_dispatch.value())) {
+    clear_tentative(st);
+    st.state = initial_state(m.state.id, state_seed(m));
     st.tokens = 0;
     st.kv_bytes = m.state.bytes_held ? m.state.bytes_held : 0;
     st.eos_enabled = false;
@@ -145,8 +161,12 @@ Result<PreparedMember> CpuDecodeExecutor::prepare_member(
   auto t0 = std::chrono::steady_clock::now();
   // mu_ is held by the caller.
   SeqState& st = states_[m.state.id];
+  st.last_used = ++uses_;
+  // The fabric has one live dispatch per sequence: a newer one means that the
+  // transition prepared for the older one will never be committed.
+  if (st.has_tentative && req.dispatch_id.value() > st.prepared_dispatch.value()) clear_tentative(st);
   {
-    auto r = ensure_initialized(st, m);
+    auto r = ensure_initialized(st, m, req.dispatch_id);
     if (!r.ok()) return failed<PreparedMember>(r.error().code, r.error().message);
   }
   // Do not allow a second prepare for the same authoritative sequence
@@ -243,22 +263,42 @@ Result<PreparedMember> CpuDecodeExecutor::prepare_member(
 
 Result<PreparedDecode> CpuDecodeExecutor::prepare(const DecodeExecutionRequest& req) {
   std::lock_guard<std::mutex> lk(mu_);
+  forget_old();
   PreparedDecode out;
   out.dispatch_id = req.dispatch_id;
   out.epoch = req.epoch;
   out.worker = req.worker;
   out.worker_boot = req.worker_boot;
   Nanoseconds total = 0;
+  std::size_t succeeded = 0;
   for (const DecodeMemberSpec& m : req.members) {
     auto r = prepare_member(m, req, &total);
     if (!r.ok()) {
-      // A prepare failure for one member fails the group prepare; no committed
-      // state was mutated. Any tentative already staged for other members is
-      // left unresolved and will be aborted by the caller.
-      out.group_error = r.error().code;
-      out.group_error_message = r.error().message;
-      return Result<PreparedDecode>{r.error()};
+      // Members keep independent outcomes: the others go on.
+      if (out.group_error == ErrorCode::Ok) {
+        out.group_error = r.error().code;
+        out.group_error_message = r.error().message;
+      }
+      PreparedMember failed_member;
+      failed_member.sequence = m.sequence;
+      failed_member.state = m.state.id;
+      failed_member.attempt = m.attempt;
+      failed_member.generation = m.generation;
+      failed_member.dispatch = req.dispatch_id;
+      failed_member.epoch = req.epoch;
+      failed_member.worker = req.worker;
+      failed_member.worker_boot = req.worker_boot;
+      failed_member.outcome.sequence = m.sequence;
+      failed_member.outcome.attempt = m.attempt;
+      failed_member.outcome.generation = m.generation;
+      failed_member.outcome.kind = MemberOutcomeKind::RetryableFailure;
+      failed_member.outcome.retryable = true;
+      failed_member.outcome.error_code = r.error().code;
+      failed_member.outcome.error_message = r.error().message;
+      out.members.push_back(std::move(failed_member));
+      continue;
     }
+    ++succeeded;
     PreparedMember pm = std::move(r.value());
     pm.dispatch = req.dispatch_id;
     pm.epoch = req.epoch;
@@ -266,8 +306,11 @@ Result<PreparedDecode> CpuDecodeExecutor::prepare(const DecodeExecutionRequest& 
     pm.worker_boot = req.worker_boot;
     out.members.push_back(std::move(pm));
   }
+  if (succeeded == 0 && out.group_error != ErrorCode::Ok)
+    return failed<PreparedDecode>(out.group_error, out.group_error_message);
   out.group_active_ns = total;
   out.group_error = ErrorCode::Ok;
+  out.group_error_message.clear();
   return Result<PreparedDecode>::ok(std::move(out));
 }
 
@@ -328,8 +371,10 @@ Result<MemberReceipt> CpuDecodeExecutor::commit(const CommitGrant& grant) {
   st.state = std::move(st.tentative_state);
   st.tokens = after;
   st.kv_bytes = st.tentative_kv_bytes;
+  st.committed_dispatch = grant.dispatch;
   clear_tentative(st);
   consumed_proposals_[grant.proposal] = true;
+  consumed_order_.emplace_back(grant.grant_id, grant.proposal);
 
   MemberReceipt rec;
   rec.receipt_id = ReceiptId::from(grant.grant_id.value());  // deterministic

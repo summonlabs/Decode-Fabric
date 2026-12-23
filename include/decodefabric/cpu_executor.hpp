@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,9 @@ class CpuDecodeExecutor final : public DecodeExecutor {
 
   // Determinism/verification helpers (exposed for tests and benchmarks).
   static std::uint64_t kStateSize;
+  // States and receipts beyond this many are forgotten, oldest first. A state
+  // that is needed again is rebuilt.
+  static constexpr std::size_t kRetained = 65536;
   static std::vector<double> initial_state(StateId id, std::uint64_t seed);
   static std::uint64_t state_checksum(const std::vector<double>& s);
   static std::uint32_t step_token(const std::vector<double>& s);
@@ -71,12 +75,15 @@ class CpuDecodeExecutor final : public DecodeExecutor {
     DispatchId prepared_dispatch;
     std::uint64_t prepared_pre_digest = 0;
     std::uint64_t prepared_post_digest = 0;
+    DispatchId committed_dispatch;    // dispatch of the last committed step
+    std::uint64_t last_used = 0;
   };
 
   Result<PreparedMember> prepare_member(const DecodeMemberSpec& m,
                                           const DecodeExecutionRequest& req,
                                           Nanoseconds* active_ns);
-  Result<void> ensure_initialized(SeqState& st, const DecodeMemberSpec& m);
+  Result<void> ensure_initialized(SeqState& st, const DecodeMemberSpec& m, DispatchId dispatch);
+  void forget_old();
   static void clear_tentative(SeqState& st);
 
   mutable std::mutex mu_;
@@ -85,7 +92,9 @@ class CpuDecodeExecutor final : public DecodeExecutor {
   // commit of an already-applied transition).
   std::unordered_map<GrantId, MemberReceipt> receipts_by_grant_;
   std::unordered_map<ProposalId, bool> consumed_proposals_;   // committed or aborted proposal
+  std::deque<std::pair<GrantId, ProposalId>> consumed_order_;
   std::uint64_t next_proposal_ = 0;
+  std::uint64_t uses_ = 0;
   DeviceId device_id_;
   ExecutorId id_;
   DeviceDescriptor device_;

@@ -246,6 +246,11 @@ const char* to_string(FrameType t) noexcept {
     case FrameType::AuthorityReply: return "AuthorityReply";
     case FrameType::SubmitAck: return "SubmitAck";
     case FrameType::RollEpoch: return "RollEpoch";
+    case FrameType::PreparedResult: return "PreparedResult";
+    case FrameType::CommitGrant: return "CommitGrant";
+    case FrameType::CommitReceipt: return "CommitReceipt";
+    case FrameType::AbortPrepared: return "AbortPrepared";
+    case FrameType::GrantStatus: return "GrantStatus";
   }
   return "UnknownFrame";
 }

@@ -84,9 +84,13 @@ target_include_directories(decodefabric PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_compile_features(decodefabric PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(decodefabric PUBLIC Threads::Threads)
 
-if(MSVC)
+if(WIN32)
   target_link_libraries(decodefabric PRIVATE ws2_32)
+endif()
+if(MSVC)
   if(DF_CUDA_FOUND)
     target_link_libraries(decodefabric PUBLIC CUDA::cudart)
     target_compile_definitions(decodefabric PUBLIC DECODEFABRIC_CUDA_ENABLED)

@@ -121,11 +121,36 @@ std::uint32_t CudaDecodeExecutor::step_token(const std::vector<float>& s) {
   return best;
 }
 
-Result<void> CudaDecodeExecutor::ensure_initialized(DevState& st, const DecodeMemberSpec& m) {
+void CudaDecodeExecutor::forget_old() {
+  if (states_.size() > kRetained) {
+    const std::uint64_t keep_from = uses_ - kRetained / 2;
+    for (auto it = states_.begin(); it != states_.end();) {
+      if (it->second.has_tentative || it->second.last_used >= keep_from) { ++it; continue; }
+      if (it->second.device) cudaFree(it->second.device);
+      if (it->second.tentative) cudaFree(it->second.tentative);
+      it = states_.erase(it);
+    }
+  }
+  while (consumed_order_.size() > kRetained) {
+    receipts_by_grant_.erase(consumed_order_.front().first);
+    consumed_proposals_.erase(consumed_order_.front().second);
+    consumed_order_.pop_front();
+  }
+}
+
+Result<void> CudaDecodeExecutor::ensure_initialized(DevState& st, const DecodeMemberSpec& m, DispatchId dispatch) {
+  // A state ahead of a newer dispatch holds a step whose receipt was refused
+  // (a retry, a lost connection, an earlier snapshot): it is built again.
+  if (st.inited && st.tokens > m.generated_tokens && dispatch.value() > st.committed_dispatch.value()) {
+    clear_tentative(st);
+    cudaFree(st.device);
+    st.device = nullptr;
+    st.inited = false;
+  }
   if (!st.inited) {
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&st.device), kStateSize * sizeof(float));
     if (e != cudaSuccess) return failed<void>(ErrorCode::BackendError, "cudaMalloc committed failed");
-    std::vector<float> init = initial_state(m.state.id, m.attempt.value());
+    std::vector<float> init = initial_state(m.state.id, state_seed(m));
     e = cudaMemcpy(st.device, init.data(), kStateSize * sizeof(float), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) { cudaFree(st.device); st.device = nullptr; return failed<void>(ErrorCode::BackendError, "cudaMemcpy init failed"); }
     st.kv_bytes = m.state.bytes_held ? m.state.bytes_held : 0;
@@ -201,8 +226,12 @@ Result<PreparedMember> CudaDecodeExecutor::prepare_member(const DecodeMemberSpec
                                   "cudaSetDevice failed: " + std::string(cudaGetErrorString(err)));
 
   DevState& st = states_[m.state.id];
+  st.last_used = ++uses_;
+  // The fabric has one live dispatch per sequence: a newer one means that the
+  // transition prepared for the older one will never be committed.
+  if (st.has_tentative && req.dispatch_id.value() > st.prepared_dispatch.value()) clear_tentative(st);
   {
-    auto r = ensure_initialized(st, m);
+    auto r = ensure_initialized(st, m, req.dispatch_id);
     if (!r.ok()) return failed<PreparedMember>(r.error().code, r.error().message);
   }
   if (st.has_tentative) {
@@ -324,19 +353,42 @@ Result<PreparedDecode> CudaDecodeExecutor::prepare(const DecodeExecutionRequest&
   std::lock_guard<std::mutex> lk(mu_);
   if (cudaSetDevice(cuda_device_) != cudaSuccess)
     return failed<PreparedDecode>(ErrorCode::BackendError, "cudaSetDevice failed");
+  forget_old();
   PreparedDecode out;
   out.dispatch_id = req.dispatch_id;
   out.epoch = req.epoch;
   out.worker = req.worker;
   out.worker_boot = req.worker_boot;
   Nanoseconds total = 0;
+  std::size_t succeeded = 0;
   for (const DecodeMemberSpec& m : req.members) {
     auto r = prepare_member(m, req, &total);
     if (!r.ok()) {
-      out.group_error = r.error().code;
-      out.group_error_message = r.error().message;
-      return Result<PreparedDecode>{r.error()};
+      // Members keep independent outcomes: the others go on.
+      if (out.group_error == ErrorCode::Ok) {
+        out.group_error = r.error().code;
+        out.group_error_message = r.error().message;
+      }
+      PreparedMember failed_member;
+      failed_member.sequence = m.sequence;
+      failed_member.state = m.state.id;
+      failed_member.attempt = m.attempt;
+      failed_member.generation = m.generation;
+      failed_member.dispatch = req.dispatch_id;
+      failed_member.epoch = req.epoch;
+      failed_member.worker = req.worker;
+      failed_member.worker_boot = req.worker_boot;
+      failed_member.outcome.sequence = m.sequence;
+      failed_member.outcome.attempt = m.attempt;
+      failed_member.outcome.generation = m.generation;
+      failed_member.outcome.kind = MemberOutcomeKind::RetryableFailure;
+      failed_member.outcome.retryable = true;
+      failed_member.outcome.error_code = r.error().code;
+      failed_member.outcome.error_message = r.error().message;
+      out.members.push_back(std::move(failed_member));
+      continue;
     }
+    ++succeeded;
     PreparedMember pm = std::move(r.value());
     pm.dispatch = req.dispatch_id;
     pm.epoch = req.epoch;
@@ -344,8 +396,11 @@ Result<PreparedDecode> CudaDecodeExecutor::prepare(const DecodeExecutionRequest&
     pm.worker_boot = req.worker_boot;
     out.members.push_back(std::move(pm));
   }
+  if (succeeded == 0 && out.group_error != ErrorCode::Ok)
+    return failed<PreparedDecode>(out.group_error, out.group_error_message);
   out.group_active_ns = total;
   out.group_error = ErrorCode::Ok;
+  out.group_error_message.clear();
   return Result<PreparedDecode>::ok(std::move(out));
 }
 
@@ -418,7 +473,9 @@ Result<MemberReceipt> CudaDecodeExecutor::commit(const CommitGrant& grant) {
   st.tokens = after;
   st.token = st.tentative_token;
   st.checksum = st.tentative_checksum;
+  st.committed_dispatch = grant.dispatch;
   consumed_proposals_[grant.proposal] = true;
+  consumed_order_.emplace_back(grant.grant_id, grant.proposal);
   clear_tentative(st);
 
   MemberReceipt rec;

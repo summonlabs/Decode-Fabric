@@ -37,7 +37,7 @@ here as limitations; this lists only what is genuinely out of scope or bounded.
   re-dispatches the sequence from its unchanged committed pre-state under fresh
   authority. For the shipped synthetic executor the deterministic
   reconstruction contract is exactly: re-initialize the recurrent state from the
-  sequence identity/attempt and step forward the receipt chain from the
+  state identity and first attempt, and step forward the receipt chain from the
   committed pre-state digest. A real model/KV executor must provide its own
   reconstruction contract at the same boundary.
 - **State digests are per-backend.** CPU and CUDA produce different digest values

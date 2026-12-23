@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -130,6 +132,13 @@ struct DecodeFabric::Impl {
     std::uint32_t attempt_count = 1;
     TimePoint arrival, ready_at, last_token_at, last_grouped_at, last_dispatched_at;
     bool ever_ran = false;
+    std::uint32_t mismatches = 0;        // prepares in a row whose pre-state did not match
+    AttemptId origin_attempt;            // first attempt: the executor state starts from it
+    // The backend that made the committed steps. State digests differ between
+    // backends, so later steps have to run on the same one.
+    bool has_backend = false;
+    BackendKind backend = BackendKind::CPU;
+    BackendKind in_flight_backend = BackendKind::CPU;
   };
 
   struct DevMem {
@@ -149,6 +158,9 @@ struct DecodeFabric::Impl {
   std::unique_ptr<Clock> own_clock;
   Clock* clock = nullptr;
   mutable std::shared_mutex mtx;
+  // MinGW sets a shared_mutex up at its first use, and that must not be a use by
+  // two threads at once: one of them would go on without the lock.
+  Impl() { std::lock_guard<std::shared_mutex> first_use(mtx); }
 
   CoordinatorEpoch epoch{1};
   std::unordered_map<SequenceId, Seq> seqs;
@@ -158,14 +170,16 @@ struct DecodeFabric::Impl {
   std::unordered_map<TenantId, std::uint64_t> tenant_tokens;
   std::unordered_map<TenantId, std::uint32_t> tenant_active;
   std::unordered_map<SequenceId, SequenceState> terminal_records;
+  std::deque<SequenceId> ended;   // sequences that ended, oldest first
   std::unordered_map<ReservationId, Reservation> reservations;
   // A group reservation is shared by every member of its dispatch and holds one
   // capacity unit of the worker the dispatch went to. Both are given back when
   // the last member leaves the dispatch, not when the first one does.
-  struct Holders { WorkerId worker; std::uint32_t members = 0; };
+  struct Holders { WorkerId worker; std::uint32_t members = 0; DispatchId dispatch; DecodeGroup group; };
   std::unordered_map<ReservationId, Holders> reservation_holders;
   std::vector<Event> events;
   std::size_t event_head = 0;
+  std::uint64_t next_event = 1;
   Stats stats;
   std::unordered_map<WorkerId, WorkerBootId> worker_current_boot;
   std::uint64_t next_seq = 1, next_group = 1, next_dispatch = 1, next_reservation = 1;
@@ -177,9 +191,17 @@ struct DecodeFabric::Impl {
   void ensure_clock() { if (!clock) { own_clock = std::make_unique<MonotonicClock>(); clock = own_clock.get(); } }
   TimePoint now() const { return clock->now(); }
   void record_event(EventKind k, RequestId r = {}, SequenceId s = {}, std::string detail = {}) {
+    switch (k) {
+      case EventKind::RequestRejected: stats.requests_rejected++; break;
+      case EventKind::BackpressureApplied: stats.backpressure_events++; break;
+      case EventKind::GroupFormed: stats.group_formed++; break;
+      case EventKind::GroupGrew: stats.group_grew++; break;
+      case EventKind::GroupShrank: stats.group_shrank++; break;
+      default: break;
+    }
     if (cfg.event_capacity == 0) return;  // no retention configured
     Event e;
-    e.id = EventId::from(events.size() + 1);
+    e.id = EventId::from(next_event++);
     e.time = now();
     e.kind = k;
     e.request = r;
@@ -187,6 +209,45 @@ struct DecodeFabric::Impl {
     e.detail = std::move(detail);
     if (events.size() < cfg.event_capacity) events.push_back(std::move(e));
     else { events[event_head] = std::move(e); event_head = (event_head + 1) % cfg.event_capacity; }
+  }
+
+  void record_end(SequenceId seq, SequenceState state) {
+    terminal_records[seq] = state;
+    ended.push_back(seq);
+  }
+
+  // Forgets the sequences that ended first. Called when no reference into
+  // seqs is held.
+  void forget_ended() {
+    while (cfg.limits.max_finished_sequences > 0 && ended.size() > cfg.limits.max_finished_sequences) {
+      const SequenceId seq = ended.front();
+      ended.pop_front();
+      terminal_records.erase(seq);
+      auto it = seqs.find(seq);
+      if (it == seqs.end()) continue;
+      auto rit = req_to_seq.find(it->second.req.id);
+      if (rit != req_to_seq.end() && rit->second == seq) req_to_seq.erase(rit);
+      seqs.erase(it);
+    }
+  }
+
+  // One grant is issued per token. A settled one is kept for a while so that a
+  // repeated receipt is recognised.
+  void forget_grants() {
+    constexpr std::size_t kKept = 65536;
+    if (grant_ledger.size() < 2 * kKept) return;
+    std::erase_if(grant_ledger, [&](const auto& kv) {
+      if (kv.first.value() + kKept >= next_grant) return false;
+      if (kv.second.status != 0) return true;
+      const auto it = seqs.find(kv.second.grant.sequence);
+      return it == seqs.end() || is_terminal(it->second.machine.state()) ||
+             !it->second.has_inflight_grant || it->second.in_flight_grant != kv.first;
+    });
+  }
+
+  static std::uint64_t kv_growth(const Seq& s) {
+    if (s.state.estimated_growth > 0) return s.state.estimated_growth;
+    return s.req.estimated_kv_growth_per_token > 0 ? s.req.estimated_kv_growth_per_token : 64;
   }
 
   bool release_reservation(SequenceId seq) {
@@ -242,19 +303,32 @@ struct DecodeFabric::Impl {
            st == SequenceState::ReadyForNextToken || st == SequenceState::Yielded;
   }
 
-  CompatibilityKey key_for_model(const DecodeRequest& req) const {
-    // Find a registered worker supporting req.model+revision(+adapter) and, if a
-    // device constraint is present, that device.
+  // The key of a registered worker that supports req.model+revision+adapter
+  // and, if a device constraint is present, has that device. The healthy worker
+  // with room and the least work comes first: a key names a device, and a
+  // sequence keyed to a lost or full worker would not run anywhere else.
+  CompatibilityKey key_for_model(const DecodeRequest& req, const Seq* seq = nullptr) const {
+    CompatibilityKey best;
+    int best_rank = -1;
+    std::uint64_t best_load = 0;
+    WorkerId best_worker;
     for (const auto& kv : workers) {
       const WorkerDescriptor& w = kv.second;
       if (req.device_constraint.is_valid() && w.device.id != req.device_constraint) continue;
+      const bool room = w.advertised_capacity == 0 || w.active_reservations < w.advertised_capacity;
+      const int rank = w.health != WorkerHealth::Healthy ? 0 : room ? 2 : 1;
       for (const auto& mk : w.supported_models) {
-        if (mk.model == req.model && mk.revision == req.revision && mk.adapter == req.adapter) {
-          return mk;
-        }
+        if (mk.model != req.model || mk.revision != req.revision || mk.adapter != req.adapter) continue;
+        if (seq && seq->has_backend && mk.backend != seq->backend) continue;
+        if (rank < best_rank) break;
+        if (rank == best_rank &&
+            (w.active_reservations > best_load ||
+             (w.active_reservations == best_load && kv.first.value() > best_worker.value()))) break;
+        best = mk; best_rank = rank; best_load = w.active_reservations; best_worker = kv.first;
+        break;
       }
     }
-    return CompatibilityKey{};
+    return best;
   }
 
   void update_tenant_tokens(TenantId t, std::uint64_t by) {
@@ -285,6 +359,27 @@ struct DecodeFabric::Impl {
     }
   }
 
+  // A prepare that does not start from the committed state is dispatched again:
+  // another worker, or a rebuilt state, may match. The number of tries is
+  // bounded like any other failure.
+  void mismatch_reconcile(Seq& s, SequenceId seq, const char* reason) {
+    record_event(EventKind::StaleRejected, s.req.id, seq, reason);
+    if (++s.mismatches < std::max<std::uint32_t>(1, cfg.retry_policy.max_attempts)) {
+      stale_reconcile(s, seq);
+      return;
+    }
+    s.has_inflight = false;
+    s.in_flight_dispatch = DispatchId::null();
+    abort_pending_grant(s);
+    release_reservation(seq);
+    if (s.machine.transition_to(SequenceState::NonRetryableFailure).ok()) {
+      dec_tenant(s.req.tenant);
+      record_end(seq, SequenceState::NonRetryableFailure);
+      stats.sequences_failed++;
+      record_event(EventKind::RetryFailed, s.req.id, seq, reason);
+    }
+  }
+
   // A retry mints an attempt id the sequence has never used: attempts only grow.
   AttemptId mint_attempt(const Seq& s) const {
     std::uint64_t a = next_dispatch + 1000000;
@@ -300,7 +395,7 @@ struct DecodeFabric::Impl {
         s.machine.transition_to(SequenceState::StepCompleted);
         s.machine.transition_to(SequenceState::ReadyForNextToken);
         s.machine.transition_to(SequenceState::Yielded);
-        s.ready_at = mo.finished_at;
+        s.ready_at = now();  // finished_at is on the worker's own timeline
         record_event(EventKind::Yielding, s.req.id, mo.sequence, "yielded");
         break;
       }
@@ -311,7 +406,7 @@ struct DecodeFabric::Impl {
           // lead to Retrying, so the terminal state is entered directly.)
           if (s.machine.transition_to(SequenceState::NonRetryableFailure).ok()) {
             dec_tenant(s.req.tenant);
-            terminal_records[mo.sequence] = SequenceState::NonRetryableFailure;
+            record_end(mo.sequence, SequenceState::NonRetryableFailure);
             stats.sequences_failed++;
             record_event(EventKind::RetryFailed, s.req.id, mo.sequence, "retry_budget_exhausted");
           }
@@ -336,7 +431,7 @@ struct DecodeFabric::Impl {
         if (s.machine.state() == SequenceState::Dispatched) s.machine.transition_to(SequenceState::NonRetryableFailure);
         dec_tenant(s.req.tenant);
         stats.sequences_failed++;
-        terminal_records[mo.sequence] = SequenceState::NonRetryableFailure;
+        record_end(mo.sequence, SequenceState::NonRetryableFailure);
         record_event(EventKind::RequestRejected, s.req.id, mo.sequence, mo.error_message);
         break;
       }
@@ -345,7 +440,7 @@ struct DecodeFabric::Impl {
           s.machine.transition_to(SequenceState::Cancelled);
           dec_tenant(s.req.tenant);
           stats.cancellations++; stats.sequences_cancelled++;
-          terminal_records[mo.sequence] = SequenceState::Cancelled;
+          record_end(mo.sequence, SequenceState::Cancelled);
           record_event(EventKind::SequenceCancelled, s.req.id, mo.sequence, "backend_cancel");
         }
         break;
@@ -355,12 +450,15 @@ struct DecodeFabric::Impl {
           s.machine.transition_to(SequenceState::DeadlineExpired);
           dec_tenant(s.req.tenant);
           stats.deadline_misses++; stats.sequences_expired++;
-          terminal_records[mo.sequence] = SequenceState::DeadlineExpired;
+          record_end(mo.sequence, SequenceState::DeadlineExpired);
           record_event(EventKind::SequenceExpired, s.req.id, mo.sequence, "backend_expired");
         }
         break;
       }
-      default: break;
+      default:
+        // The worker did not run the step: it is dispatched again.
+        stale_reconcile(s, mo.sequence);
+        break;
     }
   }
 
@@ -396,6 +494,7 @@ struct DecodeFabric::Impl {
 // ===========================================================================
 DecodeFabric::DecodeFabric(Config config) : impl_(std::make_unique<Impl>()) {
   impl_->cfg = config;
+  impl_->clock = config.clock;
   impl_->ensure_clock();
   impl_->stats.max_active_sequences = config.limits.max_active_sequences;
   impl_->stats.tokens_per_cycle_budget = config.limits.tokens_per_cycle_budget;
@@ -414,6 +513,7 @@ CoordinatorEpoch DecodeFabric::epoch() const {
 // ===========================================================================
 AdmissionDecision DecodeFabric::submit(const DecodeRequest& in) {
   std::unique_lock lk(impl_->mtx);
+  impl_->forget_ended();
   AdmissionDecision d;
   d.request = in.id;
   if (!in.validate().ok()) {
@@ -432,11 +532,48 @@ AdmissionDecision DecodeFabric::submit(const DecodeRequest& in) {
     impl_->record_event(EventKind::RequestRejected, req.id, {}, d.reason);
     return d;
   }
+  if (req.latency_class > impl_->cfg.group_limits.max_latency_class) {
+    // No group takes it, so it would wait for good.
+    d.admitted = false;
+    d.reason = "latency_class_not_served";
+    d.facts.push_back("latency_class_above_limit");
+    impl_->record_event(EventKind::RequestRejected, req.id, {}, d.reason);
+    return d;
+  }
+  // A request id names one live sequence: cancelling the request would reach
+  // only the later one.
+  if (auto known = impl_->req_to_seq.find(req.id); known != impl_->req_to_seq.end()) {
+    auto live = impl_->seqs.find(known->second);
+    if (live != impl_->seqs.end() && !is_terminal(live->second.machine.state()) &&
+        live->first != req.sequence) {
+      d.admitted = false;
+      d.reason = "duplicate_request_id";
+      d.facts.push_back("duplicate_request");
+      impl_->record_event(EventKind::RequestRejected, req.id, req.sequence, d.reason);
+      return d;
+    }
+  }
   // Backpressure checks.
   std::uint32_t active = 0;
   std::uint64_t outstanding = 0;
+  bool state_in_use = false;
+  // A request without a state id gets the one of its sequence.
+  const StateId state = req.state.id.is_valid() ? req.state.id : StateId::from(req.sequence.value());
   for (const auto& kv : impl_->seqs) {
-    if (!is_terminal(kv.second.machine.state())) { ++active; outstanding += kv.second.budget.remaining(); }
+    if (is_terminal(kv.second.machine.state())) continue;
+    if (kv.second.state.id == state) state_in_use = true;
+    ++active;
+    const std::uint64_t left = kv.second.budget.remaining();
+    outstanding = left > UINT64_MAX - outstanding ? UINT64_MAX : outstanding + left;
+  }
+  if (state_in_use && impl_->seqs.find(req.sequence) == impl_->seqs.end()) {
+    // The executor keeps one state per state id; two sequences would advance
+    // the same one.
+    d.admitted = false;
+    d.reason = "state_id_in_use";
+    d.facts.push_back("duplicate_state");
+    impl_->record_event(EventKind::RequestRejected, req.id, req.sequence, d.reason);
+    return d;
   }
   bool backpressured = false;
   std::string bp_reason;
@@ -447,6 +584,13 @@ AdmissionDecision DecodeFabric::submit(const DecodeRequest& in) {
   if (!backpressured && impl_->cfg.group_limits.max_tenant_share > 0 &&
       ta != impl_->tenant_active.end() && ta->second >= impl_->cfg.group_limits.max_tenant_share) {
     backpressured = true; bp_reason = "tenant_limit_exceeded";
+  }
+  if (!backpressured && impl_->cfg.limits.max_outstanding_tokens > 0) {
+    const std::uint64_t limit = impl_->cfg.limits.max_outstanding_tokens;
+    const std::uint64_t wanted = req.max_generation_length - req.pregenerated;
+    if (outstanding >= limit || wanted > limit - outstanding) {
+      backpressured = true; bp_reason = "outstanding_token_limit_reached";
+    }
   }
   if (backpressured) {
     d.admitted = false;
@@ -459,6 +603,7 @@ AdmissionDecision DecodeFabric::submit(const DecodeRequest& in) {
   Impl::Seq s;
   s.req = req;
   s.current_attempt = req.initial_attempt.is_valid() ? req.initial_attempt : AttemptId::from(req.id.value());
+  s.origin_attempt = s.current_attempt;
   s.budget = TokenBudget(req.max_generation_length);
   if (req.pregenerated > 0) {
     (void)s.budget.advance(req.pregenerated);
@@ -485,6 +630,7 @@ AdmissionDecision DecodeFabric::submit(const DecodeRequest& in) {
   } else {
     id = SequenceId::from(impl_->next_seq++);
   }
+  if (!s.state.id.is_valid()) s.state.id = StateId::from(id.value());
   impl_->seqs.emplace(id, std::move(s));
   impl_->req_to_seq[req.id] = id;
 
@@ -522,7 +668,7 @@ CancelResult DecodeFabric::cancel(SequenceId seq) {
     impl_->dec_tenant(s.req.tenant);
     impl_->stats.cancellations++;
     impl_->stats.sequences_cancelled++;
-    impl_->terminal_records[seq] = SequenceState::Cancelled;
+    impl_->record_end(seq, SequenceState::Cancelled);
     impl_->record_event(EventKind::SequenceCancelled, s.req.id, seq, "cancelled");
   }
   c.state = s.machine.state();
@@ -571,7 +717,7 @@ RetryResult DecodeFabric::retry(SequenceId seq) {
     if (s.attempt_count >= impl_->cfg.retry_policy.max_attempts) {
       if (s.machine.transition_to(SequenceState::NonRetryableFailure).ok()) {
         impl_->dec_tenant(s.req.tenant);
-        impl_->terminal_records[seq] = SequenceState::NonRetryableFailure;
+        impl_->record_end(seq, SequenceState::NonRetryableFailure);
         impl_->stats.sequences_failed++;
         impl_->record_event(EventKind::RetryFailed, s.req.id, seq, "retry_budget_exhausted");
       }
@@ -665,7 +811,7 @@ Result<void> DecodeFabric::advance(TimePoint tn) {
         impl_->dec_tenant(s.req.tenant);
         impl_->stats.deadline_misses++;
         impl_->stats.sequences_expired++;
-        impl_->terminal_records[kv.first] = SequenceState::DeadlineExpired;
+        impl_->record_end(kv.first, SequenceState::DeadlineExpired);
         impl_->record_event(EventKind::SequenceExpired, s.req.id, kv.first, "deadline");
       }
       continue;
@@ -677,7 +823,7 @@ Result<void> DecodeFabric::advance(TimePoint tn) {
       impl_->dec_tenant(s.req.tenant);
       impl_->stats.cancellations++;
       impl_->stats.sequences_cancelled++;
-      impl_->terminal_records[kv.first] = SequenceState::Cancelled;
+      impl_->record_end(kv.first, SequenceState::Cancelled);
       impl_->record_event(EventKind::SequenceCancelled, s.req.id, kv.first, "cancelled");
     }
   }
@@ -708,14 +854,14 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       s.machine.transition_to(SequenceState::DeadlineExpired);
       impl_->dec_tenant(s.req.tenant);
       impl_->stats.deadline_misses++; impl_->stats.sequences_expired++;
-      impl_->terminal_records[kv.first] = SequenceState::DeadlineExpired;
+      impl_->record_end(kv.first, SequenceState::DeadlineExpired);
     }
     if (s.machine.state() == SequenceState::CancelRequested) {
       impl_->release_reservation(kv.first);
       s.machine.transition_to(SequenceState::Cancelled);
       impl_->dec_tenant(s.req.tenant);
       impl_->stats.cancellations++; impl_->stats.sequences_cancelled++;
-      impl_->terminal_records[kv.first] = SequenceState::Cancelled;
+      impl_->record_end(kv.first, SequenceState::Cancelled);
     }
   }
 
@@ -733,13 +879,13 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       impl_->release_reservation(kv.first);
       if (s.machine.transition_to(SequenceState::Completed).ok()) {
         impl_->dec_tenant(s.req.tenant);
-        impl_->terminal_records[kv.first] = SequenceState::Completed;
+        impl_->record_end(kv.first, SequenceState::Completed);
         impl_->stats.sequences_completed++;
         impl_->record_event(EventKind::SequenceCompleted, s.req.id, kv.first, "budget_exhausted");
       }
       continue;
     }
-    CompatibilityKey k = impl_->key_for_model(s.req);
+    CompatibilityKey k = impl_->key_for_model(s.req, &s);
     if (!k.valid()) continue;
     Candidate c;
     c.seq = kv.first;
@@ -767,14 +913,39 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
     cands.push_back(std::move(c));
   }
 
+  // Tenants that got fewer tokens for their weight than the best served one
+  // come forward by what they lack.
+  std::unordered_map<TenantId, double> service;
+  double most_service = 0.0;
+  for (const Candidate& c : cands) {
+    const Impl::Seq& s = impl_->seqs[c.seq];
+    auto tt = impl_->tenant_tokens.find(s.req.tenant);
+    const double got = tt == impl_->tenant_tokens.end() ? 0.0 : static_cast<double>(tt->second) / s.req.tenant_weight;
+    service[s.req.tenant] = got;
+    most_service = std::max(most_service, got);
+  }
+  if (most_service > 0.0) {
+    for (Candidate& c : cands) {
+      c.comp.fairness_deficit = 1.0 - service[impl_->seqs[c.seq].req.tenant] / most_service;
+      c.comp.score += 0.20 * c.comp.fairness_deficit;
+      c.score = c.comp.score;
+    }
+  }
+
   // Deterministic tie-break: sort by score desc, then seq id asc.
   std::stable_sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
     if (a.score != b.score) return a.score > b.score;
     return a.seq.value() < b.seq.value();
   });
 
+  if (impl_->cfg.limits.max_ready_candidates > 0 && cands.size() > impl_->cfg.limits.max_ready_candidates)
+    cands.resize(impl_->cfg.limits.max_ready_candidates);
+
   // Group formation: pack ready candidates by CompatibilityKey under limits.
-  struct Formed { CompatibilityKey key; std::vector<SequenceId> members; };
+  struct Formed {
+    CompatibilityKey key; std::vector<SequenceId> members;
+    std::uint64_t work = 0, growth = 0; std::uint32_t urgent = 0;
+  };
   std::unordered_map<std::string, std::size_t> group_index;
   std::vector<Formed> formed;
   for (const Candidate& c : cands) {
@@ -786,7 +957,7 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       gi = fit->second;  // reuse existing group for this key
     } else {
       group_index[ks] = formed.size();
-      formed.push_back(Formed{c.key, {}});
+      formed.push_back(Formed{c.key, {}, 0, 0, 0});
       gi = group_index[ks];
     }
     Formed& g = formed[gi];
@@ -796,16 +967,29 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
     for (const SequenceId& m : g.members) if (impl_->seqs[m].req.tenant == s.req.tenant) ++tenant_share;
     if (lim.max_tenant_share > 0 && tenant_share >= lim.max_tenant_share) continue;
     if (lim.max_latency_class != LatencyClass::Bulk && s.req.latency_class > lim.max_latency_class) continue;
+    // The first member always fits: a sequence larger than a limit runs alone.
+    const std::uint64_t growth = Impl::kv_growth(s);
+    const bool urgent = c.comp.deadline_pressure >= 0.5;
+    const auto exceeds = [](std::uint64_t used, std::uint64_t more, std::uint64_t limit) {
+      return limit > 0 && (used >= limit || more > limit - used);
+    };
+    if (!g.members.empty() &&
+        (exceeds(g.work, s.current_length, lim.max_work_units) ||
+         exceeds(g.growth, growth, lim.max_kv_growth_bytes) ||
+         (urgent && exceeds(g.urgent, 1, lim.max_deadline_pressure)))) continue;
     // A member is dispatched only if it really entered Grouped; otherwise every
     // later transition of its step would fail and it would run with a state
     // that can never complete.
     if (!s.machine.transition_to(SequenceState::Grouped).ok()) continue;
     g.members.push_back(c.seq);
+    g.work = s.current_length > UINT64_MAX - g.work ? UINT64_MAX : g.work + s.current_length;
+    g.growth = growth > UINT64_MAX - g.growth ? UINT64_MAX : g.growth + growth;
+    if (urgent) ++g.urgent;
     s.last_grouped_at = tn;
-    s.ready_at = tn;
   }
 
   // For each formed group, place on a worker, reserve memory, dispatch.
+  std::uint64_t cycle_tokens = 0;
   for (Formed& g : formed) {
     if (g.members.empty()) continue;
     // Worker placement.
@@ -815,7 +999,7 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       if (w.health != WorkerHealth::Healthy) continue;
       bool supports = false;
       for (const auto& mk : w.supported_models) {
-        if (mk.model == g.key.model && mk.revision == g.key.revision && mk.device == g.key.device) { supports = true; break; }
+        if (mk == g.key) { supports = true; break; }
       }
       if (!supports) continue;
       if (w.advertised_capacity > 0 && w.active_reservations >= w.advertised_capacity) continue;
@@ -826,29 +1010,42 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       for (const SequenceId& m : g.members) { auto& s = impl_->seqs[m]; s.machine.transition_to(SequenceState::Ready); }
       continue;
     }
-    // Memory reservation.
-    std::uint64_t growth = 0;
+    // Memory reservation. Members that do not fit stay ready: a group larger
+    // than the free memory would otherwise be refused as a whole, every cycle.
+    auto& dm = impl_->dev_mem[chosen->device.id];
+    std::uint64_t room = UINT64_MAX;
+    if (dm.capacity > 0) {
+      const std::uint64_t floor = std::max(dm.headroom_floor, impl_->cfg.group_limits.memory_headroom_bytes);
+      const std::uint64_t unreserved = dm.capacity > dm.reserved ? dm.capacity - dm.reserved : 0;
+      room = unreserved > floor ? unreserved - floor : 0;
+    }
+    const std::uint64_t token_budget = impl_->cfg.limits.tokens_per_cycle_budget;
+    std::uint64_t growth = 0, work = 0;
+    bool no_room = false;
+    std::vector<SequenceId> placed;
     for (const SequenceId& m : g.members) {
       auto& s = impl_->seqs[m];
-      growth += s.state.estimated_growth ? s.state.estimated_growth : 64;
-    }
-    auto& dm = impl_->dev_mem[chosen->device.id];
-    std::uint64_t capacity = dm.capacity;
-    if (capacity > 0) {
-      std::uint64_t headroom = capacity > dm.reserved ? capacity - dm.reserved : 0;
-      if (growth > headroom || (dm.headroom_floor > 0 && headroom < dm.headroom_floor)) {
-        for (const SequenceId& m : g.members) { auto& s = impl_->seqs[m]; s.machine.transition_to(SequenceState::Ready); }
-        impl_->record_event(EventKind::BackpressureApplied, {}, {}, "memory_headroom");
+      const std::uint64_t bytes = Impl::kv_growth(s);
+      const bool fits = bytes <= room - growth;
+      if (!fits || (token_budget > 0 && cycle_tokens >= token_budget)) {
+        no_room = no_room || !fits;
+        s.machine.transition_to(SequenceState::Ready);
         continue;
       }
+      growth += bytes;
+      work = s.current_length > UINT64_MAX - work ? UINT64_MAX : work + s.current_length;
+      ++cycle_tokens;
+      placed.push_back(m);
     }
+    if (no_room) impl_->record_event(EventKind::BackpressureApplied, {}, {}, "memory_headroom");
+    if (placed.empty()) continue;
+    g.members = std::move(placed);
     ReservationId rid = ReservationId::from(impl_->next_reservation++);
     Reservation res;
     res.id = rid; res.kind = ReservationKind::GroupReservation;
     res.group = DecodeGroupId::from(impl_->next_group++);
     res.device = chosen->device.id; res.bytes = growth; res.made_at = tn;
     impl_->reservations.emplace(rid, res);
-    impl_->reservation_holders[rid] = Impl::Holders{chosen->id, static_cast<std::uint32_t>(g.members.size())};
     dm.reserved += growth;
     impl_->record_event(EventKind::ReservationGranted, {}, {}, "group_reservation");
 
@@ -862,6 +1059,21 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
     d.key = g.key;
     d.device = chosen->device;
     d.issued_at = tn;
+    {
+      Impl::Holders h;
+      h.worker = chosen->id;
+      h.members = static_cast<std::uint32_t>(g.members.size());
+      h.dispatch = d.id;
+      h.group.id = d.group; h.group.key = g.key; h.group.members = g.members; h.group.created_at = tn;
+      h.group.estimated_work = work; h.group.estimated_kv_growth = growth;
+      impl_->reservation_holders[rid] = std::move(h);
+      auto [prev, first] = impl_->prev_group_members.try_emplace(g.key.to_string());
+      if (first) impl_->record_event(EventKind::GroupFormed, {}, {}, h.group.to_string());
+      else if (g.members.size() != prev->second.size())
+        impl_->record_event(g.members.size() > prev->second.size() ? EventKind::GroupGrew : EventKind::GroupShrank,
+                            {}, {}, std::to_string(prev->second.size()) + " -> " + std::to_string(g.members.size()));
+      prev->second = g.members;
+    }
     for (const SequenceId& m : g.members) {
       auto& s = impl_->seqs[m];
       DecodeMemberSpec ms;
@@ -873,6 +1085,7 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       ms.generated_tokens = s.generated;
       ms.remaining_budget = s.budget.remaining();
       ms.payload.assign(s.req.sampling_metadata.begin(), s.req.sampling_metadata.end());
+      ms.origin_attempt = s.origin_attempt;
       d.members.push_back(std::move(ms));
       // Authority bookkeeping for stale checks.
       s.in_flight_dispatch = d.id;
@@ -880,7 +1093,9 @@ std::vector<Dispatch> DecodeFabric::schedule(TimePoint tn) {
       s.in_flight_worker_boot = d.worker_boot;
       s.in_flight_epoch = d.epoch;
       s.in_flight_generation = s.generation;
+      s.in_flight_backend = g.key.backend;
       s.has_inflight = true;
+      if (tn > s.ready_at) impl_->stats.total_queue_ns += tn - s.ready_at;
       s.reservation = rid;
       s.last_dispatched_at = tn;
       s.machine.transition_to(SequenceState::Reserved);
@@ -911,11 +1126,17 @@ Result<void> DecodeFabric::apply_completion(const DecodeExecutionResult& result)
     }
     Impl::Seq& s = it->second;
 
+    const bool failed_live = s.has_inflight && !mo.succeeded() &&
+        result.dispatch_id == s.in_flight_dispatch && result.worker == s.in_flight_worker &&
+        result.worker_boot == s.in_flight_worker_boot && mo.attempt == s.current_attempt;
+
     // --- Authority validation, most-stale first. ---
     if (result.epoch != impl_->epoch) {
       // Only a result for the live dispatch ends it; a replay of an older one
-      // must not take the live dispatch's reservation or authority away.
-      impl_->reconcile_if_current(s, mo.sequence, result.dispatch_id);
+      // must not take the live dispatch's reservation or authority away. A
+      // failure of the live step also ends its grant: no receipt will follow.
+      if (failed_live) impl_->stale_reconcile(s, mo.sequence);
+      else impl_->reconcile_if_current(s, mo.sequence, result.dispatch_id);
       impl_->stats.stale_rejections++;
       impl_->record_event(EventKind::StaleRejected, s.req.id, mo.sequence, "stale_epoch");
       continue;
@@ -969,6 +1190,8 @@ Result<void> DecodeFabric::apply_completion(const DecodeExecutionResult& result)
     if (mo.kind == MemberOutcomeKind::StaleAuthorityRejected) {
       impl_->stats.stale_rejections++;
       impl_->record_event(EventKind::StaleRejected, s.req.id, mo.sequence, "backend_rejected");
+      // The live dispatch was refused by its own worker and will not run.
+      if (failed_live) impl_->stale_reconcile(s, mo.sequence);
       continue;
     }
 
@@ -1000,6 +1223,19 @@ Result<void> DecodeFabric::apply_completion(const DecodeExecutionResult& result)
 // ===========================================================================
 Result<DecodeFabric::AuthorizeResult> DecodeFabric::authorize_prepared(const PreparedDecode& prepared) {
   std::unique_lock lk(impl_->mtx);
+  impl_->forget_grants();
+  // Members of the dispatch the worker returned nothing for, because it could
+  // not prepare the group or left them out. They are settled below; otherwise
+  // they would stay in flight for good.
+  std::vector<SequenceId> unanswered;
+  for (const auto& kv : impl_->reservation_holders) {
+    if (kv.second.dispatch != prepared.dispatch_id || kv.second.worker != prepared.worker) continue;
+    for (const SequenceId& m : kv.second.group.members) {
+      if (std::none_of(prepared.members.begin(), prepared.members.end(),
+                       [&](const PreparedMember& pm) { return pm.sequence == m; }))
+        unanswered.push_back(m);
+    }
+  }
   AuthorizeResult ar;
   ar.dispatch_id = prepared.dispatch_id;
   ar.epoch = prepared.epoch;
@@ -1146,7 +1382,7 @@ Result<DecodeFabric::AuthorizeResult> DecodeFabric::authorize_prepared(const Pre
       continue;
     }
     if (pm.committed_position_before != s.generated) {
-      impl_->stale_reconcile(s, pm.sequence);
+      impl_->mismatch_reconcile(s, pm.sequence, "committed_position_mismatch");
       impl_->stats.stale_rejections++;
 
       ga.rejected = true; ga.aborted = true; ga.error_code = ErrorCode::InvalidArgument;
@@ -1155,7 +1391,7 @@ Result<DecodeFabric::AuthorizeResult> DecodeFabric::authorize_prepared(const Pre
       continue;
     }
     if (s.state_digest_established && pm.pre_state_digest != s.committed_state_digest) {
-      impl_->stale_reconcile(s, pm.sequence);
+      impl_->mismatch_reconcile(s, pm.sequence, "state_digest_mismatch");
       impl_->stats.stale_rejections++;
 
       ga.rejected = true; ga.aborted = true; ga.error_code = ErrorCode::StateDigestMismatch;
@@ -1168,9 +1404,9 @@ Result<DecodeFabric::AuthorizeResult> DecodeFabric::authorize_prepared(const Pre
     CommitGrant g;
     g.grant_id = gid;
     g.proposal = pm.proposal;
-    g.epoch = prepared.epoch;
-    g.worker = prepared.worker;
-    g.worker_boot = prepared.worker_boot;
+    g.epoch = pm.epoch;
+    g.worker = pm.worker;
+    g.worker_boot = pm.worker_boot;
     g.sequence = pm.sequence;
     g.state = pm.state;
     g.attempt = pm.attempt;
@@ -1198,6 +1434,26 @@ Result<DecodeFabric::AuthorizeResult> DecodeFabric::authorize_prepared(const Pre
     ar.members.push_back(std::move(ga));
     impl_->record_event(EventKind::ReservationGranted, s.req.id, pm.sequence, "commit_grant_issued");
 
+  }
+  for (const SequenceId& seq : unanswered) {
+    auto it = impl_->seqs.find(seq);
+    if (it == impl_->seqs.end()) continue;
+    Impl::Seq& s = it->second;
+    if (!s.has_inflight || s.has_inflight_grant || s.in_flight_dispatch != prepared.dispatch_id ||
+        s.in_flight_worker != prepared.worker || s.in_flight_worker_boot != prepared.worker_boot ||
+        s.in_flight_epoch != prepared.epoch) continue;
+    if (prepared.epoch != impl_->epoch || s.machine.state() != SequenceState::Dispatched) {
+      impl_->stale_reconcile(s, seq);
+      continue;
+    }
+    s.has_inflight = false;
+    s.in_flight_dispatch = DispatchId::null();
+    MemberOutcome mo;
+    mo.sequence = seq;
+    mo.kind = MemberOutcomeKind::RetryableFailure;
+    mo.error_code = prepared.group_error;
+    mo.error_message = prepared.group_error_message;
+    impl_->apply_noncommit_outcome(s, mo);
   }
   return Result<AuthorizeResult>::ok(std::move(ar));
 }
@@ -1241,6 +1497,8 @@ Result<void> DecodeFabric::apply_commit_receipt(const ReceiptDecode& receipts) {
           rec.worker_boot == g.worker_boot && rec.epoch == g.epoch &&
           rec.dispatch == g.dispatch &&
           rec.committed_position_before == g.committed_position &&
+          rec.committed_position_after == g.committed_position + 1 &&
+          rec.terminal == g.terminal &&
           rec.pre_state_digest == g.pre_state_digest &&
           rec.post_state_digest == g.post_state_digest)) {
       impl_->stats.stale_rejections++;
@@ -1287,6 +1545,9 @@ Result<void> DecodeFabric::apply_commit_receipt(const ReceiptDecode& receipts) {
     // expected committed pre-state.
     s.committed_state_digest = rec.post_state_digest;
     s.state_digest_established = true;
+    s.mismatches = 0;
+    s.has_backend = true;
+    s.backend = s.in_flight_backend;
 
     // The accepted-generation record IS the durable, idempotent receipt of this
     // exact authorized transition (promotion was observed via the receipt).
@@ -1299,7 +1560,7 @@ Result<void> DecodeFabric::apply_commit_receipt(const ReceiptDecode& receipts) {
       s.machine.transition_to(SequenceState::Completed);
       impl_->dec_tenant(s.req.tenant);
       impl_->stats.sequences_completed++;
-      impl_->terminal_records[rec.sequence] = SequenceState::Completed;
+      impl_->record_end(rec.sequence, SequenceState::Completed);
       impl_->record_event(EventKind::SequenceCompleted, s.req.id, rec.sequence, "terminal");
     } else {
       s.machine.transition_to(SequenceState::StepCompleted);
@@ -1412,7 +1673,13 @@ std::vector<Dispatch> DecodeFabric::pump_once(DecodeExecutor& executor, TimePoin
     { std::string k = d.key.to_string(); req.group_payload.assign(k.begin(), k.end()); }
 
     // PREPARE
-    auto prep = executor.prepare(req);
+    auto prep = [&]() -> Result<PreparedDecode> {
+      try {
+        return executor.prepare(req);
+      } catch (const std::exception& e) {
+        return failed<PreparedDecode>(ErrorCode::BackendError, e.what());
+      }
+    }();
     if (!prep.ok()) {
       // Backend-level prepare failure: report a retryable failure for each
       // member through the non-commit outcome path (no executor advance).
@@ -1456,6 +1723,9 @@ std::vector<Dispatch> DecodeFabric::pump_once(DecodeExecutor& executor, TimePoin
     rd.epoch = d.epoch;
     rd.worker = d.worker;
     rd.worker_boot = d.worker_boot;
+    DecodeExecutionResult uncommitted;
+    uncommitted.dispatch_id = d.id; uncommitted.epoch = d.epoch;
+    uncommitted.worker = d.worker; uncommitted.worker_boot = d.worker_boot;
     for (std::size_t i = 0; i < ar.members.size(); ++i) {
       GrantOrAbort& ga = ar.members[i];
       if (ga.rejected || ga.aborted || !ga.has_grant) {
@@ -1464,18 +1734,31 @@ std::vector<Dispatch> DecodeFabric::pump_once(DecodeExecutor& executor, TimePoin
         if (ga.has_abort) (void)executor.abort(ga.abort_spec);
         continue;
       }
-      auto cr = executor.commit(ga.grant);
+      auto cr = [&]() -> Result<MemberReceipt> {
+        try {
+          return executor.commit(ga.grant);
+        } catch (const std::exception& e) {
+          return failed<MemberReceipt>(ErrorCode::BackendError, e.what());
+        }
+      }();
       if (cr.ok()) {
         MemberReceipt mr = std::move(cr.value());
         mr.committed_at = tn;
         rd.receipts.push_back(std::move(mr));
       } else {
-        // Commit rejected (e.g. conflict): abort the prepared transition.
-        if (ga.has_abort) (void)executor.abort(ga.abort_spec);
+        // Commit rejected (e.g. conflict): abort the prepared transition. The
+        // step failed; the grant would otherwise stay pending for good.
+        (void)executor.abort(ga.abort_spec);
+        MemberOutcome mo;
+        mo.sequence = ga.grant.sequence; mo.kind = MemberOutcomeKind::RetryableFailure;
+        mo.attempt = ga.grant.attempt; mo.generation = ga.grant.generation;
+        mo.error_code = cr.error().code; mo.error_message = cr.error().message; mo.retryable = true;
+        uncommitted.outcomes.push_back(std::move(mo));
       }
     }
     // FINALIZE (fabric canonical advance only after confirmed receipts).
     (void)apply_commit_receipt(rd);
+    if (!uncommitted.outcomes.empty()) (void)apply_completion(uncommitted);
   }
   return ds;
 }
@@ -1532,6 +1815,7 @@ Snapshot DecodeFabric::snapshot() const {
   sn.active = 0;
   for (const auto& kv : impl_->seqs) if (!is_terminal(kv.second.machine.state())) sn.active++;
   for (const auto& kv : impl_->reservations) sn.reservations.push_back(kv.second);
+  for (const auto& kv : impl_->reservation_holders) sn.groups.push_back(kv.second.group);
   for (const auto& kv : impl_->workers) sn.workers.push_back(kv.second);
   for (const auto& kv : impl_->tenant_tokens)
     sn.per_tenant_tokens.push_back("tenant=" + std::to_string(kv.first.value()) + " tokens=" + std::to_string(kv.second));
@@ -1548,6 +1832,7 @@ std::vector<Event> DecodeFabric::events() const {
   std::vector<Event> out;
   out = impl_->events;
   // Reassemble ring order (oldest first).
+  std::rotate(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(impl_->event_head), out.end());
   return out;
 }
 
@@ -1565,9 +1850,27 @@ Explain DecodeFabric::explain(SequenceId seq, const std::string& q) const {
   e.facts.push_back("generated=" + std::to_string(s.generated));
   e.facts.push_back("budget=" + std::to_string(s.budget.remaining()));
   if (q == "why_waiting") {
-    e.answer = "sequence has " + std::string(to_string(s.machine.state())) + "; lacking a compatible worker/group or memory headroom";
-    e.factors.push_back("no_compatible_worker");
-    e.factors.push_back("no_memory_headroom");
+    const CompatibilityKey k = impl_->key_for_model(s.req, &s);
+    bool healthy = false, room = false, memory = false;
+    for (const auto& kv : impl_->workers) {
+      const WorkerDescriptor& w = kv.second;
+      if (w.health != WorkerHealth::Healthy ||
+          std::find(w.supported_models.begin(), w.supported_models.end(), k) == w.supported_models.end()) continue;
+      healthy = true;
+      if (w.advertised_capacity != 0 && w.active_reservations >= w.advertised_capacity) continue;
+      room = true;
+      auto dm = impl_->dev_mem.find(w.device.id);
+      if (dm == impl_->dev_mem.end() || dm->second.capacity == 0) { memory = true; continue; }
+      const std::uint64_t floor = std::max(dm->second.headroom_floor, impl_->cfg.group_limits.memory_headroom_bytes);
+      const std::uint64_t left = dm->second.capacity > dm->second.reserved ? dm->second.capacity - dm->second.reserved : 0;
+      if (left > floor && left - floor >= Impl::kv_growth(s)) memory = true;
+    }
+    if (!impl_->is_candidate_state(s.machine.state())) e.factors.push_back("state_" + std::string(to_string(s.machine.state())));
+    else if (!k.valid() || !healthy) e.factors.push_back("no_compatible_worker");
+    else if (!room) e.factors.push_back("worker_capacity_in_use");
+    else if (!memory) e.factors.push_back("no_memory_headroom");
+    else e.factors.push_back("waiting_for_next_cycle");
+    e.answer = "sequence has " + std::string(to_string(s.machine.state())) + "; " + e.factors.back();
   } else if (q == "why_ready") {
     e.answer = "sequence is eligible for the next decode iteration";
     e.factors.push_back("ready");
@@ -1575,7 +1878,7 @@ Explain DecodeFabric::explain(SequenceId seq, const std::string& q) const {
     e.answer = "sequence shares a compatibility key with its group";
     e.factors.push_back("compatible_key");
   }
-  e.facts.push_back("key=" + impl_->key_for_model(s.req).to_string());
+  e.facts.push_back("key=" + impl_->key_for_model(s.req, &s).to_string());
   return e;
 }
 
@@ -1695,6 +1998,10 @@ Result<std::vector<std::uint8_t>> DecodeFabric::serialize_state() const {
     }
     w.ns(s.req.per_token_target_ns);
     w.ns(s.req.arrival.ns);
+    // Version 5: what the executor state is rebuilt from, and where.
+    w.u64(s.origin_attempt.value());
+    w.u64(s.req.estimated_kv_growth_per_token);
+    w.u8(s.has_backend ? static_cast<std::uint8_t>(static_cast<std::uint8_t>(s.backend) + 1) : 0);
   }
   // terminal records
   std::uint64_t tcount = static_cast<std::uint64_t>(impl_->terminal_records.size());
@@ -1732,6 +2039,8 @@ Result<std::vector<std::uint8_t>> DecodeFabric::serialize_state() const {
     }
   }
   w.u64(impl_->receipt_count);
+  // Version 5: the clock reading. The clock may start over before a recovery.
+  w.ns(impl_->now().ns);
   std::vector<std::uint8_t> body = w.take();
   std::uint32_t crc = Crc32::update(0xFFFFFFFFu, body.data(), body.size());
   crc = ~crc;
@@ -1765,10 +2074,10 @@ Result<void> DecodeFabric::recover_state(const std::vector<std::uint8_t>& bytes)
   auto m3 = r.u8(); if (!m3.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "missing magic");
   if (m0.value() != 'D' || m1.value() != 'F' || m2.value() != 'S' || m3.value() != 'T')
     return failed<void>(ErrorCode::PersistenceCorrupt, "bad magic");
-  // Version 3 snapshots are still read; their sequence records lack the
-  // version-4 fields, which keep their defaults.
+  // Version 3 and 4 snapshots are still read; their sequence records lack the
+  // later fields, which keep their defaults.
   auto ver = r.u32();
-  if (!ver.ok() || (ver.value() != kPersistenceVersion && ver.value() != 3))
+  if (!ver.ok() || ver.value() < 3 || ver.value() > kPersistenceVersion)
     return failed<void>(ErrorCode::PersistenceUnknownVersion, "bad persistence version");
   const std::uint32_t version = ver.value();
   auto ep = r.u64(); if (!ep.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "epoch");
@@ -1896,6 +2205,17 @@ Result<void> DecodeFabric::recover_state(const std::vector<std::uint8_t>& bytes)
       s.req.per_token_target_ns = ptt.value();
       s.req.arrival = TimePoint(arr.value());
     }
+    s.origin_attempt = s.current_attempt;
+    if (version >= 5) {
+      auto oat = r.u64(); if (!oat.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "origin attempt");
+      auto kvg = r.u64(); if (!kvg.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "kv growth");
+      auto bkd = r.u8(); if (!bkd.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "backend");
+      if (bkd.value() > static_cast<std::uint8_t>(BackendKind::CUDA) + 1) return corrupt("backend out of range");
+      s.origin_attempt = AttemptId::from(oat.value());
+      s.req.estimated_kv_growth_per_token = kvg.value();
+      s.has_backend = bkd.value() != 0;
+      if (s.has_backend) s.backend = static_cast<BackendKind>(bkd.value() - 1);
+    }
     s.req.state = s.state;
     // Never restore a stale in-flight authority as current.
     s.has_inflight = false;
@@ -2011,18 +2331,42 @@ Result<void> DecodeFabric::recover_state(const std::vector<std::uint8_t>& bytes)
     grant_ledger[gr.grant.grant_id] = std::move(gr);
   }
   auto rcnt = r.u64(); if (!rcnt.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "receipt count");
+  Nanoseconds saved_at = 0;
+  if (version >= 5) {
+    auto at = r.ns(); if (!at.ok()) return failed<void>(ErrorCode::PersistenceTruncated, "clock reading");
+    saved_at = at.value();
+  }
   if (r.remaining() != 0) return corrupt("trailing bytes in state");
 
   // ---- Every record is valid: replace the live state. ----
   impl_->epoch = CoordinatorEpoch::from(ep.value());
   impl_->next_seq = next_seq.value();
-  impl_->next_dispatch = next_d.value();
+  // The earlier process handed out ids after it saved this state. A gap keeps
+  // new ones apart, so a late result of that work never matches.
+  constexpr std::uint64_t kHandedOutSince = 1ull << 32;
+  impl_->next_dispatch = next_d.value() + kHandedOutSince;
   impl_->seqs = std::move(seqs);
   impl_->req_to_seq = std::move(req_to_seq);
   impl_->terminal_records = std::move(terminal_records);
   impl_->tenant_active = std::move(tenant_active);
   impl_->grant_ledger = std::move(grant_ledger);
   impl_->receipt_count = rcnt.value();
+  // A clock behind the one of the snapshot started over with the machine. The
+  // times are moved with it, so that deadlines keep their distance.
+  const TimePoint recovered_at = impl_->now();
+  const Nanoseconds back = saved_at > recovered_at.ns ? saved_at - recovered_at.ns : 0;
+  impl_->ended.clear();
+  impl_->tenant_tokens.clear();
+  impl_->prev_group_members.clear();
+  for (auto& kv : impl_->seqs) {
+    Impl::Seq& s = kv.second;
+    if (s.req.deadline.ns != 0) s.req.deadline -= back;
+    if (s.req.arrival.ns != 0) s.req.arrival -= back;
+    s.arrival = s.req.arrival;
+    s.ready_at = recovered_at;
+    if (is_terminal(s.machine.state())) impl_->ended.push_back(kv.first);
+    impl_->update_tenant_tokens(s.req.tenant, s.generated);
+  }
   // Nothing restored is in flight, so the reservations and worker capacity
   // that live work held are given back.
   impl_->reservations.clear();
@@ -2032,6 +2376,7 @@ Result<void> DecodeFabric::recover_state(const std::vector<std::uint8_t>& bytes)
   // Grant ids handed out after recovery never repeat a restored one.
   for (const auto& kv : impl_->grant_ledger)
     if (kv.first.value() >= impl_->next_grant) impl_->next_grant = kv.first.value() + 1;
+  impl_->next_grant += kHandedOutSince;
   // Recompute derived/total counters from the restored sequences (the raw
   // aggregate counters are derived, never trusted from the wire).
   impl_->stats.generated_tokens = 0;

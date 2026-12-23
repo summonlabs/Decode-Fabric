@@ -24,6 +24,9 @@ struct FabricLimits {
   std::uint64_t tokens_per_cycle_budget = 0;   // 0 = unbounded (per scheduling cycle)
   std::uint64_t memory_headroom_bytes = 0;     // capacity reserve floor
   std::uint32_t max_ready_candidates = 0;      // 0 = unbounded (ready set cap)
+  // Sequences that ended stay known (state, duplicate ids) until this many
+  // ended after them. 0 = unbounded.
+  std::uint32_t max_finished_sequences = 100000;
 };
 
 // Retry policy. Retries always mint a NEW AttemptId; committed tokens remain

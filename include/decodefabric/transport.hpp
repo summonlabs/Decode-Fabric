@@ -28,6 +28,11 @@ class TcpConnection {
   Result<protocol::Frame> recv_frame();
 
   void close();
+  // Ends the connection for whichever thread is reading from or writing to it;
+  // that thread sees an error. The socket itself stays open until close().
+  void interrupt();
+  // A send that makes no progress for this long fails.
+  void set_send_timeout(int milliseconds);
   bool valid() const;
   int last_error() const { return last_error_; }
   void* socket_handle() const { return socket_; }
@@ -36,8 +41,8 @@ class TcpConnection {
  private:
   friend class TcpListener;
   void* socket_ = nullptr;   // SOCKET as void*
-  std::vector<std::uint8_t> recv_buf_;
   protocol::FrameDecoder decoder_;
+  std::vector<std::uint8_t> recv_buf_;
   int last_error_ = 0;
   // Serializes sends on this connection. The coordinator's schedule thread may
   // write a dispatch while a per-connection handler thread writes a commit
@@ -54,6 +59,8 @@ class TcpListener {
 
   Result<void> listen(const std::string& host, int port);
   Result<TcpConnection> accept();
+  // True when a connection waits to be accepted; waits for one up to this long.
+  bool wait(int milliseconds) const;
   void close();
   int port() const { return port_; }
   void* socket_handle() const { return socket_; }

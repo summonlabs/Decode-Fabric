@@ -76,7 +76,14 @@ struct DecodeMemberSpec {
   TokenCount remaining_budget = 0;  // tokens remaining before this step
   std::vector<std::uint8_t> payload;  // opaque executor-specific input (sampling
                                       // metadata, per-member tensor/state blobs)
+  AttemptId origin_attempt;      // the sequence's first attempt; its state is
+                                 // rebuilt from it after a retry (null: attempt)
 };
+
+// The attempt a sequence's initial state is derived from.
+inline std::uint64_t state_seed(const DecodeMemberSpec& m) noexcept {
+  return m.origin_attempt.is_valid() ? m.origin_attempt.value() : m.attempt.value();
+}
 
 // --- Decode execution request ----------------------------------------------
 struct DecodeExecutionRequest {
@@ -291,7 +298,8 @@ class DecodeExecutor {
   // proposed next step into tentative storage, leaves committed state
   // unchanged, and returns one PreparedMember per input member. Must not
   // silently overwrite an unresolved prepared transition for the same
-  // authoritative sequence generation (it should reject it instead).
+  // authoritative sequence generation (it should reject it instead). A newer
+  // dispatch supersedes the transition prepared for an older one.
   virtual Result<PreparedDecode> prepare(const DecodeExecutionRequest& req) = 0;
 
   // Commit phase. Receives one one-use commit grant, locates the exact prepared

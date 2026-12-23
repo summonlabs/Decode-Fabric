@@ -180,6 +180,8 @@ std::vector<std::uint8_t> encode_execute_request(const DecodeExecutionRequest& r
   for (const DecodeMemberSpec& m : req.members) write_member(w, m);
   w.bytes(req.group_payload);
   w.ns(req.deadline_hint_ns);
+  // The first attempt of each member; a request without them is still read.
+  for (const DecodeMemberSpec& m : req.members) w.u64(m.origin_attempt.value());
   return w.take();
 }
 Result<DecodeExecutionRequest> decode_execute_request(const std::vector<std::uint8_t>& bytes) {
@@ -200,6 +202,12 @@ Result<DecodeExecutionRequest> decode_execute_request(const std::vector<std::uin
   }
   auto gp = r.bytes(); if (!gp.ok()) return Result<DecodeExecutionRequest>{gp.error()};
   auto dh = r.ns(); if (!dh.ok()) return Result<DecodeExecutionRequest>{dh.error()};
+  if (r.remaining() > 0) {
+    for (DecodeMemberSpec& m : req.members) {
+      auto oa = r.u64(); if (!oa.ok()) return Result<DecodeExecutionRequest>{oa.error()};
+      m.origin_attempt = AttemptId::from(oa.value());
+    }
+  }
   req.dispatch_id = DispatchId::from(did.value()); req.epoch = CoordinatorEpoch::from(ep.value());
   req.worker = WorkerId::from(wk.value()); req.worker_boot = WorkerBootId::from(wb.value());
   req.reservation_id = rid.value(); req.key = key.value(); req.device = dev.value();
@@ -261,6 +269,7 @@ Result<DecodeExecutionResult> decode_execute_result(const std::vector<std::uint8
     auto at = r.u64(); if (!at.ok()) return Result<DecodeExecutionResult>{at.error()};
     auto gr = r.u64(); if (!gr.ok()) return Result<DecodeExecutionResult>{gr.error()};
     mo.sequence = SequenceId::from(seq.value());
+    if (k.value() > static_cast<std::uint8_t>(MemberOutcomeKind::StaleAuthorityRejected)) return Result<DecodeExecutionResult>{Error{ErrorCode::ProtocolInvalidField, "member outcome out of range"}};
     mo.kind = static_cast<MemberOutcomeKind>(k.value());
     mo.generated = gn.value(); mo.token_identifier = tid.value();
     mo.terminal = te.value() != 0;
@@ -320,6 +329,7 @@ Result<DecodeRequest> decode_submit_request(const std::vector<std::uint8_t>& byt
   auto sm = r.str(); if (!sm.ok()) return Result<DecodeRequest>{sm.error()};
   auto st = read_state(r); if (!st.ok()) return Result<DecodeRequest>{st.error()};
   auto ar = r.ns(); if (!ar.ok()) return Result<DecodeRequest>{ar.error()};
+  if (lc.value() > static_cast<std::uint8_t>(LatencyClass::Bulk)) return Result<DecodeRequest>{Error{ErrorCode::ProtocolInvalidField, "latency class out of range"}};
   req.id = RequestId::from(id.value()); req.initial_attempt = AttemptId::from(ia.value());
   req.tenant = TenantId::from(tn.value()); req.model = ModelId::from(md.value());
   req.revision = ModelRevision::from(rv.value()); req.adapter = AdapterId::from(ad.value());
@@ -467,6 +477,7 @@ static Result<MemberOutcome> read_outcome(Reader& r) {
   auto at = r.u64(); if (!at.ok()) return Result<MemberOutcome>{at.error()};
   auto gr = r.u64(); if (!gr.ok()) return Result<MemberOutcome>{gr.error()};
   mo.sequence = SequenceId::from(seq.value());
+  if (k.value() > static_cast<std::uint8_t>(MemberOutcomeKind::StaleAuthorityRejected)) return Result<MemberOutcome>{Error{ErrorCode::ProtocolInvalidField, "member outcome out of range"}};
   mo.kind = static_cast<MemberOutcomeKind>(k.value());
   mo.generated = gn.value(); mo.token_identifier = tid.value();
   mo.terminal = te.value() != 0;
@@ -586,6 +597,7 @@ Result<CommitGrant> decode_commit_grant(const std::vector<std::uint8_t>& bytes) 
   g.generation = DecodeGeneration::from(gn.value()); g.dispatch = DispatchId::from(di.value());
   g.committed_position = cp.value(); g.pre_state_digest = pre.value();
   g.post_state_digest = post.value(); g.delta_digest = dd.value();
+  if (ok.value() > static_cast<std::uint8_t>(MemberOutcomeKind::StaleAuthorityRejected)) return Result<CommitGrant>{Error{ErrorCode::ProtocolInvalidField, "member outcome out of range"}};
   g.outcome_kind = static_cast<MemberOutcomeKind>(ok.value()); g.terminal = term.value() != 0;
   g.token_identifier = tok.value(); g.active_ns = an.value();
   return Result<CommitGrant>::ok(std::move(g));
@@ -653,6 +665,7 @@ Result<ReceiptDecode> decode_commit_receipts(const std::vector<std::uint8_t>& by
     rec.dispatch = DispatchId::from(k.value());
     rec.committed_position_before = cb.value(); rec.committed_position_after = ca.value();
     rec.pre_state_digest = pre.value(); rec.post_state_digest = post.value(); rec.delta_digest = dd.value();
+    if (ok.value() > static_cast<std::uint8_t>(MemberOutcomeKind::StaleAuthorityRejected)) return Result<ReceiptDecode>{Error{ErrorCode::ProtocolInvalidField, "member outcome out of range"}};
     rec.outcome_kind = static_cast<MemberOutcomeKind>(ok.value()); rec.terminal = term.value() != 0;
     rec.token_identifier = tok.value(); rec.active_ns = an.value(); rec.committed_at = TimePoint(cat.value());
     res.receipts.push_back(std::move(rec));

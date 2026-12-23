@@ -1,18 +1,17 @@
 #include "decodefabric/transport.hpp"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <cstdio>
 #include <cstring>
 
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace decodefabric::transport {
 
-static bool winsock_started = false;
 static int ensure_winsock() {
-  if (winsock_started) return 0;
-  WSADATA d;
-  int rc = WSAStartup(MAKEWORD(2, 2), &d);
-  if (rc == 0) winsock_started = true;
+  static const int rc = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d); }();
   return rc;
 }
 
@@ -32,6 +31,17 @@ TcpConnection& TcpConnection::operator=(TcpConnection&& o) noexcept {
 void TcpConnection::close() {
   SOCKET s = from_void(socket_);
   if (s != INVALID_SOCKET) { closesocket(s); socket_ = to_void(INVALID_SOCKET); }
+}
+void TcpConnection::interrupt() {
+  const SOCKET s = from_void(socket_);
+  if (s == INVALID_SOCKET) return;
+  // shutdown() alone does not wake a recv() that is already waiting.
+  ::shutdown(s, SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+}
+void TcpConnection::set_send_timeout(int milliseconds) {
+  const DWORD ms = static_cast<DWORD>(milliseconds);
+  setsockopt(from_void(socket_), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
 }
 bool TcpConnection::valid() const { return from_void(socket_) != INVALID_SOCKET; }
 
@@ -63,6 +73,8 @@ Result<void> TcpConnection::set_nonblocking(bool on) {
 }
 
 Result<void> TcpConnection::send_frame(protocol::FrameType type, const std::vector<std::uint8_t>& payload) {
+  if (payload.size() > protocol::kDefaultMaxFrameBytes - protocol::kHeaderBytes)
+    return failed<void>(ErrorCode::ProtocolOversizedFrame, "the payload does not fit into a frame");
   std::lock_guard<std::mutex> send_lk(*(send_mu_ ? send_mu_ : (send_mu_ = std::make_shared<std::mutex>())));
   SOCKET s = from_void(socket_);
   if (s == INVALID_SOCKET) return failed<void>(ErrorCode::BackendError, "not connected");
@@ -116,7 +128,8 @@ Result<void> TcpListener::listen(const std::string& host, int port) {
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return failed<void>(ErrorCode::BackendError, "socket() failed");
   int yes = 1;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+  // On Windows SO_REUSEADDR would let a second coordinator take the same port.
+  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
   struct addrinfo hints{};
   hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
   struct addrinfo* addr = nullptr;
@@ -129,8 +142,21 @@ Result<void> TcpListener::listen(const std::string& host, int port) {
   if (::listen(s, SOMAXCONN) != 0) { closesocket(s); return failed<void>(ErrorCode::BackendError, "listen failed"); }
   socket_ = to_void(s);
   port_ = port;
+  sockaddr_in bound{};
+  int bound_len = sizeof(bound);
+  if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0) port_ = ntohs(bound.sin_port);
   started_ = true;
   return Result<void>::success();
+}
+
+bool TcpListener::wait(int milliseconds) const {
+  SOCKET s = from_void(socket_);
+  if (s == INVALID_SOCKET) return false;
+  fd_set ready;
+  FD_ZERO(&ready);
+  FD_SET(s, &ready);
+  const timeval limit{milliseconds / 1000, (milliseconds % 1000) * 1000};
+  return ::select(0, &ready, nullptr, nullptr, &limit) > 0;
 }
 
 Result<TcpConnection> TcpListener::accept() {

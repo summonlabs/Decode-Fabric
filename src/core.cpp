@@ -208,12 +208,25 @@ std::string Snapshot::to_json() const {
 }
 
 // --- Explain JSON -----------------------------------------------------------
+// The question comes from the caller, or over the wire.
+static std::string json_text(const std::string& s) {
+  static const char hex[] = "0123456789abcdef";
+  std::string o;
+  for (const char c : s) {
+    const auto u = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (u < 0x20) { o += "\\u00"; o += hex[u >> 4]; o += hex[u & 15]; }
+    else o += c;
+  }
+  return o;
+}
+
 std::string Explain::to_json() const {
   std::ostringstream o;
   o << "{";
   o << "\"sequence\":" << json_id(sequence.value()) << ",";
   o << "\"request\":" << json_id(request.value()) << ",";
-  o << "\"question\":\"" << question << "\",";
+  o << "\"question\":\"" << json_text(question) << "\",";
   o << "\"answer\":\"" << answer << "\",";
   o << "\"facts\":[";
   for (std::size_t i = 0; i < facts.size(); ++i) {
@@ -244,6 +257,9 @@ Result<void> DecodeRequest::validate() const {
   if (pregenerated == max_generation_length) {
     return Result<void>{Error{ErrorCode::InvalidArgument,
                               "pregenerated tokens leave nothing to generate"}};
+  }
+  if (latency_class > LatencyClass::Bulk) {
+    return Result<void>{Error{ErrorCode::InvalidArgument, "latency class out of range"}};
   }
   if (!(tenant_weight > 0.0)) {
     return Result<void>{Error{ErrorCode::InvalidArgument,
